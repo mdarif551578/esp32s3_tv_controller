@@ -162,3 +162,8 @@ For diagnosis, collect the serial log, dashboard status and the exact action tha
 ## Contributing
 
 Bug reports and feature contributions are welcome. Include your board model, firmware version, PlatformIO build result, relevant redacted logs, and steps to reproduce the issue. Keep pull requests focused and update this README when setup or operation changes.
+
+## Thanks
+ - https://github.com/FabioGNR/pyytlounge
+
+ 
