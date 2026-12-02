@@ -818,9 +818,7 @@ hr{
 
 </details>
 
-<p class="small" style="text-align:center">
-ESP32 TV Controller · Live status refresh every 2 seconds
-</p>
+<p class="small" style="text-align:center">For setup instructions, updates, troubleshooting and additional information, visit our <a href="https://github.com/mdarif551578/esp32s3_tv_controller" target="_blank">GitHub repository</a>.</p>
 
 </main>
 
@@ -1474,53 +1472,105 @@ static void handleApiSkip() {
 // WI-FI ACCESS POINT
 // ============================================================
 
-static void startSetupAP() {
-  WiFi.persistent(false);
-  WiFi.setSleep(false);
+static bool startSetupAP() {
+    Serial.println();
+    Serial.println("[AP] Initializing setup access point...");
 
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.setHostname("esp32-tv-controller");
+    WiFi.persistent(false);
+    WiFi.setSleep(false);
 
-  uint64_t mac = ESP.getEfuseMac();
+    uint64_t mac = ESP.getEfuseMac();
 
-  char suffix[5];
+    char suffix[5];
+    snprintf(
+        suffix,
+        sizeof(suffix),
+        "%04X",
+        (unsigned)(mac & 0xFFFF)
+    );
 
-  snprintf(
-    suffix,
-    sizeof(suffix),
-    "%04X",
-    (unsigned)(mac & 0xFFFF)
-  );
+    setupApName = String("TV-CONTROLLER-") + suffix;
 
-  setupApName = String("TV-CONTROLLER-") + suffix;
+    IPAddress localIP(192, 168, 7, 1);
+    IPAddress gateway(192, 168, 7, 1);
+    IPAddress subnet(255, 255, 255, 0);
 
-  IPAddress localIP(192, 168, 7, 1);
-  IPAddress gateway(192, 168, 7, 1);
-  IPAddress subnet(255, 255, 255, 0);
+    const int MAX_ATTEMPTS = 5;
 
-  WiFi.softAPConfig(localIP, gateway, subnet);
+    for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 
-  bool ok = WiFi.softAP(
-    setupApName.c_str(),
-    AP_PASSWORD,
-    1,
-    false,
-    4
-  );
+        Serial.printf(
+            "[AP] Startup attempt %d/%d\n",
+            attempt,
+            MAX_ATTEMPTS
+        );
 
-  delay(300);
+        // Initialize Wi-Fi in AP + STA mode.
+        WiFi.mode(WIFI_AP_STA);
+        delay(500);
 
-  Serial.println();
-  Serial.println("========== SETUP ACCESS POINT ==========");
-  Serial.printf("SSID: %s\n", setupApName.c_str());
-  Serial.printf("Password: %s\n", AP_PASSWORD);
-  Serial.printf("AP status: %s\n", ok ? "STARTED" : "FAILED");
-  Serial.printf("AP IP: %s\n", WiFi.softAPIP().toString().c_str());
-  Serial.println("========================================");
+        WiFi.setSleep(false);
+        WiFi.setHostname("esp32-tv-controller");
 
-  statusLine = ok
-    ? "Setup hotspot ready"
-    : "Setup hotspot failed";
+        // Configure the setup network.
+        if (!WiFi.softAPConfig(localIP, gateway, subnet)) {
+            Serial.println("[AP] IP configuration failed");
+            delay(1000);
+            continue;
+        }
+
+        // Start the access point.
+        bool started = WiFi.softAP(
+            setupApName.c_str(),
+            AP_PASSWORD,
+            1,
+            false,
+            4
+        );
+
+        delay(1000);
+
+        IPAddress apIP = WiFi.softAPIP();
+
+        bool validIP = (
+            apIP[0] == 192 &&
+            apIP[1] == 168 &&
+            apIP[2] == 7 &&
+            apIP[3] == 1
+        );
+
+        if (started && validIP) {
+
+            Serial.println();
+            Serial.println("========== SETUP ACCESS POINT ==========");
+            Serial.printf("SSID: %s\n", setupApName.c_str());
+            Serial.printf("AP status: STARTED\n");
+            Serial.printf("AP IP: %s\n", apIP.toString().c_str());
+            Serial.printf("Attempt: %d\n", attempt);
+            Serial.println("========================================");
+
+            statusLine = "Setup hotspot ready";
+
+            return true;
+        }
+
+        Serial.println("[AP] Startup failed");
+        Serial.printf("Started: %s\n", started ? "YES" : "NO");
+        Serial.printf("AP IP: %s\n", apIP.toString().c_str());
+
+        // Clean up before retrying.
+        WiFi.softAPdisconnect(true);
+        delay(500);
+
+        WiFi.mode(WIFI_OFF);
+        delay(1000);
+    }
+
+    Serial.println("[AP] ERROR: All startup attempts failed!");
+
+    statusLine = "Setup hotspot initialization failed";
+
+    return false;
 }
 
 // Restore the setup AP if another part of the program
