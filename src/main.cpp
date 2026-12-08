@@ -10,6 +10,10 @@
 #include <IRsend.h>
 #include <IRutils.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdint.h>
 
 // ============================================================
 // HARDWARE
@@ -23,9 +27,31 @@ static constexpr char AP_PASSWORD[] = "12345678";
 
 static constexpr uint32_t WIFI_RETRY_MS = 10000;
 static constexpr uint32_t AP_CHECK_MS = 5000;
-static constexpr uint32_t AUTO_SKIP_COOLDOWN_MS = 5000;
+// Ad-session controller timing.
+static constexpr uint32_t AD_BREAK_GAP_GRACE_MS = 3500;
+static constexpr uint32_t AD_SIGNAL_FRESH_MS = 6000;
+static constexpr uint32_t AD_SKIP_QUEUE_MAX_AGE_MS = 2500;
+static constexpr uint32_t AD_SKIP_RETRY_INTERVAL_MS = 1800;
+static constexpr uint8_t AD_SKIP_MAX_ATTEMPTS = 3;
+static constexpr uint32_t AD_SEEK_UNKNOWN_GRACE_MS = 3500;
+static constexpr float AD_SEEK_TARGET_MARGIN_SECONDS = 1.0f;
+
+// Playback controls are accepted only with a recent position sample.
+static constexpr uint32_t PLAYBACK_POSITION_FRESH_MS = 5000;
+// Manual controls tolerate slower Lounge event cadence; automatic ad logic
+// continues using the shorter PLAYBACK_POSITION_FRESH_MS window.
+static constexpr uint32_t PLAYBACK_CONTROL_FRESH_MS = 15000;
+static constexpr uint32_t SEEK_QUEUE_MAX_AGE_MS = 12000;
+static constexpr uint32_t SEEK_VERIFY_REFRESH_AFTER_MS = 2500;
+static constexpr uint32_t SEEK_VERIFY_TIMEOUT_MS = 8000;
+static constexpr float SEEK_MAX_ACCUMULATED_DELTA = 300.0f;
+static constexpr uint32_t AD_SEEK_QUEUE_MAX_AGE_MS = 5000;
 
 bool autoSkipPending = false;
+bool autoAdSeekPending = false;
+uint32_t pendingAdSeekInstance = 0;
+uint32_t pendingAdSeekQueuedAtMs = 0;
+uint32_t lastAdSeekCommandInstance = 0;
 
 // ============================================================
 // OBJECTS
@@ -72,6 +98,27 @@ bool adSkippable = false;
 
 volatile bool pairRequested = false;
 volatile bool skipRequested = false;
+volatile bool seekRequested = false;
+volatile bool speedRequested = false;
+volatile float pendingSeekDelta = 0.0f;
+volatile uint32_t seekQueuedAtMs = 0;
+volatile uint32_t seekQueuedGeneration = 0;
+volatile float requestedPlaybackSpeed = 1.0f;
+static portMUX_TYPE playbackControlMux = portMUX_INITIALIZER_UNLOCKED;
+
+// A video generation changes whenever the active video changes or playback
+// data is reset. Queued seeks cannot leak onto a different video.
+uint32_t playbackGeneration = 1;
+
+// Lounge HTTP 200 means accepted by the service, not necessarily applied by
+// the TV. Keep a verification state until a fresh playback sample confirms it.
+bool seekVerificationPending = false;
+bool seekVerificationRefreshRequested = false;
+float seekVerificationTarget = 0.0f;
+uint32_t seekVerificationGeneration = 0;
+uint32_t seekVerificationStartedAtMs = 0;
+uint32_t seekVerificationBaselineSampleId = 0;
+String seekResult = "Idle";
 
 // TV connection lifecycle.
 // A previously paired TV reconnects automatically after reboot.
@@ -140,6 +187,8 @@ int playbackState = -1;
 bool playbackHasVideo = false;
 
 uint32_t lastPlaybackUpdateMs = 0;
+uint32_t lastPlaybackPositionSampleMs = 0;
+uint32_t playbackPositionSampleId = 0;
 uint32_t lastPlaybackEventMs = 0;
 
 uint32_t totalLoungeEvents = 0;
@@ -148,6 +197,24 @@ uint32_t totalLoungeEvents = 0;
 float adCurrentTime = 0.0f;
 float adDuration = 0.0f;
 String adTitle = "";
+
+// An ad break can contain multiple individual ads. A 1082 event ends the
+// current ad; it does not immediately prove that the whole break is over.
+bool adBreakActive = false;
+bool adEndObserved = false;
+bool adSkipStateKnown = false;
+bool adSkippableStateKnown = false;
+uint32_t adBreakCount = 0;
+uint32_t adInstanceId = 0;
+uint32_t adInstanceStartedAtMs = 0;
+uint32_t adEndedAtMs = 0;
+uint32_t adLastSignalAtMs = 0;
+uint32_t adBreakStartedAtMs = 0;
+uint32_t pendingAutoSkipAdInstance = 0;
+uint32_t pendingAutoSkipQueuedAtMs = 0;
+uint32_t lastSkipCommandAdInstance = 0;
+uint32_t skipAttemptAdInstance = 0;
+uint8_t skipAttemptCount = 0;
 
 
 // ============================================================
@@ -221,6 +288,37 @@ static void resetLoungeSession() {
   adSkippable = false;
   adStatus = "Unknown";
   autoSkipPending = false;
+  autoAdSeekPending = false;
+  pendingAdSeekInstance = 0;
+  pendingAdSeekQueuedAtMs = 0;
+  lastAdSeekCommandInstance = 0;
+  portENTER_CRITICAL(&playbackControlMux);
+  seekRequested = false;
+  pendingSeekDelta = 0.0f;
+  seekQueuedAtMs = 0;
+  seekQueuedGeneration = playbackGeneration;
+  speedRequested = false;
+  portEXIT_CRITICAL(&playbackControlMux);
+  seekVerificationPending = false;
+  seekVerificationRefreshRequested = false;
+  seekResult = "Cancelled: TV session reset";
+
+  adBreakActive = false;
+  adEndObserved = false;
+  adSkipStateKnown = false;
+  adSkippableStateKnown = false;
+  adBreakCount = 0;
+  adInstanceId = 0;
+  adInstanceStartedAtMs = 0;
+  adEndedAtMs = 0;
+  adLastSignalAtMs = 0;
+  adBreakStartedAtMs = 0;
+  pendingAutoSkipAdInstance = 0;
+  pendingAutoSkipQueuedAtMs = 0;
+  lastSkipCommandAdInstance = 0;
+  skipAttemptAdInstance = 0;
+  skipAttemptCount = 0;
+  lastSkipMs = 0;
 
   // Prevent the dashboard from showing playback data from a dead TV session.
   resetPlaybackData();
@@ -453,6 +551,7 @@ button.danger{
 }
 
 button:active{opacity:.8}
+button:disabled{opacity:.42;cursor:not-allowed}
 
 a{color:#8bbcff}
 
@@ -912,9 +1011,12 @@ function updatePlaybackClock(){
 
     byId("progressBar").style.width=percentage+"%";
 
+    // Keep short progress visible on long videos (e.g. 4 seconds of a
+    // multi-hour video should not be rounded down to 0.0%).
+    const percentageDigits = percentage < 1 ? 2 : 1;
     setText(
       "progressText",
-      percentage.toFixed(1)+"% completed"
+      percentage.toFixed(percentageDigits)+"% completed"
     );
 
   }else{
@@ -1089,9 +1191,12 @@ function updateDashboard(j){
   setText(
     "adDetails",
     j.adPlaying
-      ? "Advertisement position: "+formatTime(j.adPosition)+
+      ? "Ad break #"+(j.adBreakCount||0)+" · Ad #"+(j.adInstance||0)+
+        " · Position: "+formatTime(j.adPosition)+
         " / "+formatTime(j.adDuration)
-      : "No advertisement currently detected."
+      : (j.adBreakActive
+          ? "Ad ended; checking for another ad in break #"+(j.adBreakCount||0)
+          : "No active advertisement break.")
   );
 
   setText("wifiMetric",j.wifi);
@@ -1286,14 +1391,17 @@ byId("hiddenNetwork").addEventListener("change",e=>{
 
   networkList.disabled=enabled;
   networkList.required=!enabled;
+  networkList.name=enabled?"":"ssid";
 
   byId("hiddenSsid").required=enabled;
 });
 
 byId("wifiForm").addEventListener("submit",e=>{
+  // Remove any previous injected value before adding the current one.
+  const oldHidden=e.target.querySelector('input[data-hidden-ssid="1"]');
+  if(oldHidden) oldHidden.remove();
 
   if(byId("hiddenNetwork").checked){
-
     const hidden=byId("hiddenSsid").value.trim();
 
     if(!hidden){
@@ -1305,12 +1413,15 @@ byId("wifiForm").addEventListener("submit",e=>{
     networkList.name="";
 
     const field=document.createElement("input");
-
     field.type="hidden";
     field.name="ssid";
     field.value=hidden;
+    field.dataset.hiddenSsid="1";
 
     e.target.appendChild(field);
+  }else{
+    networkList.disabled=false;
+    networkList.name="ssid";
   }
 });
 
@@ -1398,8 +1509,6 @@ doc["tv"] = loungeConnected
 
     doc["quality"] = videoQuality;
     doc["speed"] = playbackSpeed;
-
-
     doc["hasVideo"] = playbackHasVideo;
 
     // Advertisement
@@ -1407,6 +1516,10 @@ doc["tv"] = loungeConnected
     doc["adTitle"] = adPlaying ? adStatus : "";
     doc["adPosition"] = adCurrentTime;
     doc["adDuration"] = adDuration;
+    doc["adBreakActive"] = adBreakActive;
+    doc["adBreakCount"] = adBreakCount;
+    doc["adInstance"] = adInstanceId;
+    doc["adSkipStateKnown"] = adSkipStateKnown;
 
     doc["skipEnabled"] = adSkipEnabled;
     doc["skippable"] = adSkippable;
@@ -1468,6 +1581,116 @@ static void handleApiSkip() {
   server.send(200, "application/json", output);
 }
 
+// Internal seek API retained for diagnostics/compatibility. The dashboard no
+// longer exposes manual playback controls. During ads, seekTo may affect only
+// the underlying video timeline and is a best-effort fallback, not an ad bypass.
+static void handleApiSeek() {
+  JsonDocument doc;
+  const float delta = server.arg("delta").toFloat();
+  const uint32_t now = millis();
+  const bool eventFresh = lastPlaybackEventMs != 0 &&
+      (uint32_t)(now - lastPlaybackEventMs) <= PLAYBACK_CONTROL_FRESH_MS;
+  const bool positionFresh = lastPlaybackPositionSampleMs != 0 &&
+      (uint32_t)(now - lastPlaybackPositionSampleMs) <= PLAYBACK_CONTROL_FRESH_MS;
+
+  if (!tvConnectionEnabled || !loungeConnected) {
+    doc["queued"] = false;
+    doc["message"] = "Connect the TV before seeking.";
+    String output; serializeJson(doc, output);
+    server.send(409, "application/json", output);
+    return;
+  }
+  const bool validPlaybackState =
+      (playbackState == 1 || playbackState == 2) || adPlaying;
+  if (!eventFresh || !positionFresh || !playbackHasVideo || playbackDuration <= 0 ||
+      !isfinite(playbackDuration) || !validPlaybackState) {
+    doc["queued"] = false;
+    doc["message"] = "Seeking requires fresh playback position data; active advertisements are supported.";
+    String output; serializeJson(doc, output);
+    server.send(409, "application/json", output);
+    return;
+  }
+  if (!isfinite(delta) || delta == 0 || delta < -120 || delta > 120) {
+    doc["queued"] = false;
+    doc["message"] = "Each seek step must be between -120 and +120 seconds.";
+    String output; serializeJson(doc, output);
+    server.send(400, "application/json", output);
+    return;
+  }
+
+  // Coalesce rapid button presses into one relative seek. This prevents three
+  // quick +10 presses from all targeting the same stale position.
+  portENTER_CRITICAL(&playbackControlMux);
+  if (!seekRequested || seekQueuedGeneration != playbackGeneration ||
+      (uint32_t)(now - seekQueuedAtMs) > SEEK_QUEUE_MAX_AGE_MS) {
+    pendingSeekDelta = delta;
+    seekQueuedGeneration = playbackGeneration;
+  } else {
+    float combined = pendingSeekDelta + delta;
+    if (combined > SEEK_MAX_ACCUMULATED_DELTA) combined = SEEK_MAX_ACCUMULATED_DELTA;
+    if (combined < -SEEK_MAX_ACCUMULATED_DELTA) combined = -SEEK_MAX_ACCUMULATED_DELTA;
+    pendingSeekDelta = combined;
+  }
+  seekQueuedAtMs = now;
+  seekRequested = true;
+  portEXIT_CRITICAL(&playbackControlMux);
+
+  doc["queued"] = true;
+  doc["delta"] = delta;
+  doc["message"] = seekVerificationPending
+      ? "Seek queued behind the current seek; rapid presses will be combined."
+      : "Seek queued; rapid presses will be combined and the TV position will be verified.";
+  String output; serializeJson(doc, output);
+  server.send(200, "application/json", output);
+}
+
+// Playback-rate changes are also blocked during ad breaks to avoid changing
+// an ad or carrying a speed command across an ad-to-video transition.
+static void handleApiSpeed() {
+  JsonDocument doc;
+  const float speed = server.arg("speed").toFloat();
+  const uint32_t now = millis();
+  const bool playbackFresh = lastPlaybackEventMs != 0 &&
+      (uint32_t)(now - lastPlaybackEventMs) <= PLAYBACK_CONTROL_FRESH_MS;
+  const bool supportedSpeed =
+      fabsf(speed - 1.0f) < 0.01f || fabsf(speed - 1.25f) < 0.01f ||
+      fabsf(speed - 1.5f) < 0.01f || fabsf(speed - 2.0f) < 0.01f;
+
+  if (!tvConnectionEnabled || !loungeConnected) {
+    doc["queued"] = false;
+    doc["message"] = "Connect the TV before changing playback speed.";
+    String output;
+    serializeJson(doc, output);
+    server.send(409, "application/json", output);
+    return;
+  }
+  if (!playbackFresh || !playbackHasVideo ||
+      (playbackState != 1 && playbackState != 2) || adPlaying || adBreakActive) {
+    doc["queued"] = false;
+    doc["message"] = "Playback speed is available only during confirmed normal video playback.";
+    String output;
+    serializeJson(doc, output);
+    server.send(409, "application/json", output);
+    return;
+  }
+  if (!supportedSpeed) {
+    doc["queued"] = false;
+    doc["message"] = "Supported speeds: 1x, 1.25x, 1.5x and 2x.";
+    String output;
+    serializeJson(doc, output);
+    server.send(400, "application/json", output);
+    return;
+  }
+
+  requestedPlaybackSpeed = speed;
+  speedRequested = true;
+  doc["queued"] = true;
+  doc["message"] = "Playback speed change queued.";
+  String output;
+  serializeJson(doc, output);
+  server.send(200, "application/json", output);
+}
+
 // ============================================================
 // WI-FI ACCESS POINT
 // ============================================================
@@ -1478,69 +1701,46 @@ static bool startSetupAP() {
 
     WiFi.persistent(false);
     WiFi.setSleep(false);
+    WiFi.setHostname("esp32-tv-controller");
 
     uint64_t mac = ESP.getEfuseMac();
-
     char suffix[5];
-    snprintf(
-        suffix,
-        sizeof(suffix),
-        "%04X",
-        (unsigned)(mac & 0xFFFF)
-    );
-
+    snprintf(suffix, sizeof(suffix), "%04X", (unsigned)(mac & 0xFFFF));
     setupApName = String("TV-CONTROLLER-") + suffix;
 
     IPAddress localIP(192, 168, 7, 1);
     IPAddress gateway(192, 168, 7, 1);
     IPAddress subnet(255, 255, 255, 0);
+    const int MAX_ATTEMPTS = 8;
 
-    const int MAX_ATTEMPTS = 5;
+    for (int attempt = 1; attempt <= MAX_ATTEMPTS; ++attempt) {
+        Serial.printf("[AP] Startup attempt %d/%d\n", attempt, MAX_ATTEMPTS);
 
-    for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-
-        Serial.printf(
-            "[AP] Startup attempt %d/%d\n",
-            attempt,
-            MAX_ATTEMPTS
-        );
-
-        // Initialize Wi-Fi in AP + STA mode.
+        // Fully reinitialize the radio after a failed cold-start attempt.
+        WiFi.softAPdisconnect(false);
+        WiFi.mode(WIFI_OFF);
+        delay(300);
         WiFi.mode(WIFI_AP_STA);
-        delay(500);
-
+        delay(400);
         WiFi.setSleep(false);
-        WiFi.setHostname("esp32-tv-controller");
 
-        // Configure the setup network.
-        if (!WiFi.softAPConfig(localIP, gateway, subnet)) {
-            Serial.println("[AP] IP configuration failed");
-            delay(1000);
+        const bool ipConfigured = WiFi.softAPConfig(localIP, gateway, subnet);
+        if (!ipConfigured) {
+            Serial.println("[AP] softAPConfig failed; retrying");
+            delay(500);
             continue;
         }
 
-        // Start the access point.
-        bool started = WiFi.softAP(
-            setupApName.c_str(),
-            AP_PASSWORD,
-            1,
-            false,
-            4
-        );
+        const bool started = WiFi.softAP(
+            setupApName.c_str(), AP_PASSWORD, 1, false, 4);
+        delay(800);
 
-        delay(1000);
+        const IPAddress apIP = WiFi.softAPIP();
+        const String activeSsid = WiFi.softAPSSID();
+        const bool validIP = apIP == localIP;
+        const bool validSsid = activeSsid == setupApName;
 
-        IPAddress apIP = WiFi.softAPIP();
-
-        bool validIP = (
-            apIP[0] == 192 &&
-            apIP[1] == 168 &&
-            apIP[2] == 7 &&
-            apIP[3] == 1
-        );
-
-        if (started && validIP) {
-
+        if (started && validIP && validSsid) {
             Serial.println();
             Serial.println("========== SETUP ACCESS POINT ==========");
             Serial.printf("SSID: %s\n", setupApName.c_str());
@@ -1548,74 +1748,64 @@ static bool startSetupAP() {
             Serial.printf("AP IP: %s\n", apIP.toString().c_str());
             Serial.printf("Attempt: %d\n", attempt);
             Serial.println("========================================");
-
             statusLine = "Setup hotspot ready";
-
             return true;
         }
 
-        Serial.println("[AP] Startup failed");
-        Serial.printf("Started: %s\n", started ? "YES" : "NO");
-        Serial.printf("AP IP: %s\n", apIP.toString().c_str());
-
-        // Clean up before retrying.
-        WiFi.softAPdisconnect(true);
-        delay(500);
-
-        WiFi.mode(WIFI_OFF);
-        delay(1000);
+        Serial.printf("[AP] Verification failed: started=%d ip=%s ssid=%s\n",
+                      started ? 1 : 0, apIP.toString().c_str(), activeSsid.c_str());
+        delay(700);
     }
 
-    Serial.println("[AP] ERROR: All startup attempts failed!");
-
-    statusLine = "Setup hotspot initialization failed";
-
+    Serial.println("[AP] ERROR: setup hotspot did not pass startup verification");
+    statusLine = "Setup hotspot initialization failed; recovery active";
     return false;
 }
 
 // Restore the setup AP if another part of the program
 // has changed the Wi-Fi mode or stopped the access point.
 static void maintainSetupAP() {
-  if (millis() - lastApCheck < AP_CHECK_MS) return;
+  const uint32_t now = millis();
+  if ((uint32_t)(now - lastApCheck) < AP_CHECK_MS) return;
+  lastApCheck = now;
 
-  lastApCheck = millis();
+  const wifi_mode_t mode = WiFi.getMode();
+  const IPAddress apIP = WiFi.softAPIP();
+  const String activeSsid = WiFi.softAPSSID();
+  const bool modeOk = mode == WIFI_AP_STA;
+  const bool ipOk = apIP == IPAddress(192, 168, 7, 1);
+  const bool ssidOk = !setupApName.isEmpty() && activeSsid == setupApName;
 
-  wifi_mode_t mode = WiFi.getMode();
+  if (!modeOk || !ipOk || !ssidOk) {
+    Serial.printf("[AP] Health check failed: mode=%d ip=%s ssid=%s; recovering\n",
+                  (int)mode, apIP.toString().c_str(), activeSsid.c_str());
 
-  if (mode != WIFI_AP_STA) {
-    Serial.println("Wi-Fi mode changed. Restoring AP+STA mode.");
-
-    WiFi.mode(WIFI_AP_STA);
-    delay(100);
-  }
-
-  IPAddress apIP = WiFi.softAPIP();
-
-  if (apIP[0] == 0) {
-    Serial.println("Setup AP missing. Restarting setup AP.");
-
-    IPAddress localIP(192, 168, 7, 1);
-    IPAddress gateway(192, 168, 7, 1);
-    IPAddress subnet(255, 255, 255, 0);
-
-    WiFi.softAPConfig(localIP, gateway, subnet);
-
-    bool ok = WiFi.softAP(
-      setupApName.c_str(),
-      AP_PASSWORD,
-      1,
-      false,
-      4
-    );
-
-    Serial.printf(
-      "Setup AP recovery: %s\n",
-      ok ? "SUCCESS" : "FAILED"
-    );
+    // Restore only the SoftAP interface. Do not power-cycle the whole radio:
+    // that would unnecessarily drop a healthy home-Wi-Fi station connection.
+    if (!loungeNetworkBusy && !wifiScanRunning) {
+      WiFi.setSleep(false);
+      if (WiFi.getMode() != WIFI_AP_STA) {
+        WiFi.mode(WIFI_AP_STA);
+        delay(150);
+      }
+      WiFi.softAPdisconnect(false);
+      delay(150);
+      IPAddress localIP(192, 168, 7, 1);
+      IPAddress gateway(192, 168, 7, 1);
+      IPAddress subnet(255, 255, 255, 0);
+      const bool configured = WiFi.softAPConfig(localIP, gateway, subnet);
+      const bool started = configured && WiFi.softAP(
+          setupApName.c_str(), AP_PASSWORD, 1, false, 4);
+      delay(350);
+      Serial.printf("[AP] SoftAP recovery configured=%d started=%d ip=%s ssid=%s\n",
+                    configured ? 1 : 0, started ? 1 : 0,
+                    WiFi.softAPIP().toString().c_str(), WiFi.softAPSSID().c_str());
+    }
   }
 
   Serial.printf(
-    "[AP] clients=%u AP-IP=%s mode=%d STA-status=%d home=%s RSSI=%d\n",
+    "[AP] healthy=%s clients=%u AP-IP=%s mode=%d STA-status=%d home=%s RSSI=%d\n",
+    (modeOk && ipOk && ssidOk) ? "YES" : "NO",
     (unsigned)WiFi.softAPgetStationNum(),
     WiFi.softAPIP().toString().c_str(),
     (int)WiFi.getMode(),
@@ -1924,21 +2114,26 @@ static String getPlaybackStateName(int state) {
 // Current playback position, estimated between TV updates.
 // This does not send any command to YouTube.
 static float getLivePlaybackPosition() {
+    // Lounge position events are not guaranteed to arrive every few seconds.
+    // Keep the dashboard clock moving from the last confirmed position while
+    // the TV is connected and reports Playing. This estimate is for display;
+    // command safety still uses the separate freshness checks.
     float position = playbackCurrentTime;
 
-    if (playbackState == 1 && lastPlaybackUpdateMs > 0) {
-        float elapsed =
-            (millis() - lastPlaybackUpdateMs) / 1000.0f;
-
-        position += elapsed;
+    if (loungeConnected && playbackState == 1 && !adPlaying &&
+        lastPlaybackUpdateMs > 0) {
+        const float elapsed =
+            (uint32_t)(millis() - lastPlaybackUpdateMs) / 1000.0f;
+        if (isfinite(elapsed) && elapsed > 0.0f) {
+            position += elapsed;
+        }
     }
 
     if (playbackDuration > 0 && position > playbackDuration) {
         position = playbackDuration;
     }
 
-    if (position < 0) position = 0;
-
+    if (!isfinite(position) || position < 0) position = 0;
     return position;
 }
 
@@ -1951,8 +2146,21 @@ static void updatePlaybackData(JsonVariantConst data) {
     String incomingVideoId = jsonString(data["videoId"]);
     if (!incomingVideoId.isEmpty()) {
         if (incomingVideoId != videoId) {
+            ++playbackGeneration;
+            if (playbackGeneration == 0) playbackGeneration = 1;
+            portENTER_CRITICAL(&playbackControlMux);
+            seekRequested = false;
+            pendingSeekDelta = 0.0f;
+            seekQueuedAtMs = 0;
+            seekQueuedGeneration = playbackGeneration;
+            portEXIT_CRITICAL(&playbackControlMux);
+            seekVerificationPending = false;
+            seekVerificationRefreshRequested = false;
+            seekResult = "Cancelled: video changed";
             playbackCurrentTime = 0;
             playbackDuration = 0;
+            lastPlaybackUpdateMs = 0;
+            lastPlaybackPositionSampleMs = 0;
             playbackHasVideo = true;
         }
         videoId = incomingVideoId;
@@ -1962,9 +2170,12 @@ static void updatePlaybackData(JsonVariantConst data) {
     if (!incomingPlaylist.isEmpty()) playlistId = incomingPlaylist;
 
     float currentTime = jsonFloat(data["currentTime"], -1);
-    if (currentTime >= 0) {
+    if (currentTime >= 0 && isfinite(currentTime)) {
         playbackCurrentTime = currentTime;
         lastPlaybackUpdateMs = millis();
+        lastPlaybackPositionSampleMs = lastPlaybackUpdateMs;
+        ++playbackPositionSampleId;
+        if (playbackPositionSampleId == 0) ++playbackPositionSampleId;
     }
 
     float duration = jsonFloat(data["duration"], -1);
@@ -1973,7 +2184,10 @@ static void updatePlaybackData(JsonVariantConst data) {
     int state = jsonInt(data["state"], -999);
     if (state == -999) state = jsonInt(data["playerState"], -999);
     if (state != -999) {
-        if (currentTime < 0 && playbackState == 1) {
+        // Anchor the estimated clock at every state transition/update that
+        // lacks currentTime. This prevents counting paused time after resume
+        // and preserves the current position when playback pauses.
+        if (currentTime < 0) {
             playbackCurrentTime = getLivePlaybackPosition();
             lastPlaybackUpdateMs = millis();
         }
@@ -1995,12 +2209,47 @@ static void updatePlaybackData(JsonVariantConst data) {
     if (speed > 0 && speed < 10) playbackSpeed = String(speed, 2) + "x";
 
     lastPlaybackEventMs = millis();
+
+    // A seek is considered verified only from a new position sample received
+    // after the command was sent and for the same video generation.
+    if (seekVerificationPending && currentTime >= 0 &&
+        seekVerificationGeneration == playbackGeneration &&
+        playbackPositionSampleId != seekVerificationBaselineSampleId &&
+        (uint32_t)(millis() - seekVerificationStartedAtMs) >= 500) {
+        float tolerance = 3.0f;
+        if (playbackDuration > 0) {
+            const float scaled = playbackDuration * 0.005f;
+            if (scaled > tolerance) tolerance = scaled;
+            if (tolerance > 8.0f) tolerance = 8.0f;
+        }
+        const float observed = getLivePlaybackPosition();
+        if (fabsf(observed - seekVerificationTarget) <= tolerance) {
+            seekVerificationPending = false;
+            seekVerificationRefreshRequested = false;
+            seekResult = "Seek verified on TV";
+            statusLine = seekResult;
+            Serial.printf("[SEEK] Verified target %.2f; TV reports %.2f (tolerance %.2f).\n",
+                          seekVerificationTarget, observed, tolerance);
+        }
+    }
 }
 
 
 
 // Reset playback information when the TV disconnects.
 static void resetPlaybackData() {
+
+    ++playbackGeneration;
+    if (playbackGeneration == 0) playbackGeneration = 1;
+    portENTER_CRITICAL(&playbackControlMux);
+    seekRequested = false;
+    pendingSeekDelta = 0.0f;
+    seekQueuedAtMs = 0;
+    seekQueuedGeneration = playbackGeneration;
+    portEXIT_CRITICAL(&playbackControlMux);
+    seekVerificationPending = false;
+    seekVerificationRefreshRequested = false;
+    seekResult = "Playback data reset";
 
     videoId = "";
     playlistId = "";
@@ -2017,6 +2266,7 @@ static void resetPlaybackData() {
     playbackHasVideo = false;
 
     lastPlaybackUpdateMs = 0;
+    lastPlaybackPositionSampleMs = 0;
     lastPlaybackEventMs = 0;
 
     adCurrentTime = 0;
@@ -2328,6 +2578,8 @@ static void startWebServer() {
   server.on("/unpair", HTTP_POST, handleUnpair);
   server.on("/reset", HTTP_POST, handleReset);
   server.on("/api/skip", HTTP_POST, handleApiSkip);
+  server.on("/api/seek", HTTP_POST, handleApiSeek);
+  server.on("/api/speed", HTTP_POST, handleApiSpeed);
 
   server.onNotFound([]() {
     server.send(404, "text/plain", "Not found");
@@ -2500,9 +2752,6 @@ static bool httpsPostForm(const String &path, const String &form,
                 path.c_str(), httpStatus, (unsigned)response.length());
   return transportOk;
 }
-
-
-static bool loungeSendCommand(const String &command);
 
 
 // ============================================================
@@ -2942,7 +3191,7 @@ static bool loungeConnectSession() {
   String body =
     "app=web&mdx-version=3&name=" +
     urlEncode("ESP32 TV Controller") +
-    "&id=" + urlEncode(cfg.deviceId) +
+    "&id=" + urlEncode(cfg.screenId) +
     "&device=REMOTE_CONTROL&capabilities=que%2Cdsdtr%2Catp%2Cvsp" +
     "&magnaKey=cloudPairedDevice&ui=false" +
     "&deviceContext=user_agent%3Ddunno%26window_width_points%3D%26window_height_points%3D%26os_name%3Dandroid%26ms%3D" +
@@ -3158,7 +3407,11 @@ static bool loungeConnectSession() {
 // ============================================================
 // YOUTUBE COMMANDS
 // ============================================================
-static bool loungeSendCommand(const String &command) {
+static bool loungeSendCommand(
+    const String &command,
+    const String &parameterName = "",
+    const String &parameterValue = ""
+) {
   if (!loungeConnected || sessionId.isEmpty() || gsessionId.isEmpty()) return false;
   if (WiFi.status() != WL_CONNECTED || wifiScanRunning || loungeNetworkBusy) return false;
 
@@ -3172,6 +3425,9 @@ static bool loungeSendCommand(const String &command) {
                "&auth_failure_option=send_error";
   String body = "count=1&ofs=" + String(currentOffset) +
                 "&req0__sc=" + urlEncode(command);
+  if (!parameterName.isEmpty()) {
+    body += "&req0_" + urlEncode(parameterName) + "=" + urlEncode(parameterValue);
+  }
 
   loungeNetworkBusy = true;
   if (!http.begin(client, url)) {
@@ -3183,6 +3439,12 @@ static bool loungeSendCommand(const String &command) {
   http.setReuse(false);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   int code = http.POST(body);
+
+  // The POST may have reached YouTube even if the response was lost.
+  // Consume the offset after every attempted POST to avoid reusing it
+  // for a different command after an ambiguous timeout.
+  commandOffset = rid;
+
   http.end();
   client.stop();
   loungeNetworkBusy = false;
@@ -3190,9 +3452,7 @@ static bool loungeSendCommand(const String &command) {
   Serial.printf("[LOUNGE] Command %s -> HTTP %d RID=%lu\n",
                 command.c_str(), code, (unsigned long)rid);
   if (code == 200) {
-    // Advance only after the server confirms HTTP success. Never blindly
-    // retry a skip command after an ambiguous transport failure.
-    commandOffset = rid;
+    // HTTP 200 confirms server acceptance, not TV-side execution.
     return true;
   }
   if (code == 400 || code == 401 || code == 403 || code == 410) {
@@ -3205,83 +3465,467 @@ static bool loungeSendCommand(const String &command) {
 
 
 // ============================================================
-// AUTOMATIC AD SKIP - IMMEDIATE
+// AD SESSION CONTROLLER
 // ============================================================
 
-static void tryAutomaticAdSkip() {
-
-    if (!cfg.autoSkip || !loungeConnected) return;
-
-    // Only send when YouTube confirms that the ad is
-    // playing and the skip button is enabled.
-    if (!adPlaying || !adSkipEnabled) return;
-
-    // Prevent duplicate pending commands.
-    if (autoSkipPending) return;
-
-    // Preserve cooldown protection.
-    if (lastSkipMs != 0 && millis() - lastSkipMs < AUTO_SKIP_COOLDOWN_MS) return;
-
-    // Queue immediately. No artificial delay.
-    autoSkipPending = true;
-
-    Serial.println(
-        "[AUTO SKIP] Skip is available. Sending as soon as event stream releases."
-    );
+static bool adSignalIsFresh() {
+    return adLastSignalAtMs != 0 &&
+           (uint32_t)(millis() - adLastSignalAtMs) <= AD_SIGNAL_FRESH_MS;
 }
 
+static void beginAdInstance(const char *source) {
+    const uint32_t now = millis();
+
+    const bool sameBreak =
+        adBreakActive &&
+        (
+            (adEndObserved &&
+             (uint32_t)(now - adEndedAtMs) <= AD_BREAK_GAP_GRACE_MS) ||
+            (adPlaying &&
+             adLastSignalAtMs != 0 &&
+             (uint32_t)(now - adLastSignalAtMs) <= AD_BREAK_GAP_GRACE_MS)
+        );
+
+    if (!sameBreak) {
+        ++adBreakCount;
+        if (adBreakCount == 0) adBreakCount = 1;
+        adBreakStartedAtMs = now;
+        Serial.printf("[AD BREAK] New break #%lu\n",
+                      (unsigned long)adBreakCount);
+    } else {
+        Serial.printf("[AD BREAK] Consecutive ad detected in break #%lu\n",
+                      (unsigned long)adBreakCount);
+    }
+
+    ++adInstanceId;
+    if (adInstanceId == 0) adInstanceId = 1;
+
+    adInstanceStartedAtMs = now;
+    adPlaying = true;
+    adEndObserved = false;
+    adBreakActive = true;
+    adEndedAtMs = 0;
+    adLastSignalAtMs = now;
+
+    // Never carry skip eligibility over from the preceding ad.
+    adSkipEnabled = false;
+    adSkippable = false;
+    adSkipStateKnown = false;
+    adSkippableStateKnown = false;
+    skipAttemptAdInstance = adInstanceId;
+    skipAttemptCount = 0;
+    lastSkipMs = 0;
+
+    adCurrentTime = 0.0f;
+    adDuration = 0.0f;
+    adTitle = "Advertisement";
+    adStatus = "Advertisement";
+
+    // Pending commands belong to one ad instance only.
+    autoSkipPending = false;
+    pendingAutoSkipAdInstance = 0;
+    pendingAutoSkipQueuedAtMs = 0;
+
+    Serial.printf("[AD] Instance #%lu started via %s\n",
+                  (unsigned long)adInstanceId,
+                  source ? source : "unknown event");
+}
+
+static void finishCurrentAd(const char *source) {
+    const uint32_t now = millis();
+
+    if (!adPlaying && adEndObserved) {
+        // Duplicate end event. Do not create a new ad identity.
+        adEndedAtMs = now;
+        adLastSignalAtMs = now;
+        return;
+    }
+
+    adPlaying = false;
+    adEndObserved = true;
+    adEndedAtMs = now;
+    adLastSignalAtMs = now;
+    adBreakActive = true;  // Keep the break open during the inter-ad gap.
+
+    adSkipEnabled = false;
+    adSkippable = false;
+    adSkipStateKnown = false;
+    adSkippableStateKnown = false;
+
+    autoSkipPending = false;
+    pendingAutoSkipAdInstance = 0;
+    pendingAutoSkipQueuedAtMs = 0;
+    autoAdSeekPending = false;
+    pendingAdSeekInstance = 0;
+    pendingAdSeekQueuedAtMs = 0;
+
+    adStatus = "Ad ended; checking for next ad";
+    adCurrentTime = 0.0f;
+    adDuration = 0.0f;
+    adTitle = "";
+
+    Serial.printf("[AD] Instance #%lu ended via %s; break grace=%lu ms\n",
+                  (unsigned long)adInstanceId,
+                  source ? source : "unknown event",
+                  (unsigned long)AD_BREAK_GAP_GRACE_MS);
+}
+
+static void maintainAdBreakState() {
+    if (!adBreakActive || adPlaying || !adEndObserved || adEndedAtMs == 0) {
+        return;
+    }
+
+    if ((uint32_t)(millis() - adEndedAtMs) > AD_BREAK_GAP_GRACE_MS) {
+        adBreakActive = false;
+        adStatus = "No active ad break";
+        adTitle = "";
+        adCurrentTime = 0.0f;
+        adDuration = 0.0f;
+        Serial.printf("[AD BREAK] Break #%lu closed after grace period\n",
+                      (unsigned long)adBreakCount);
+    }
+}
+
+static void tryAutomaticAdSkip() {
+    if (!cfg.autoSkip || !loungeConnected || !adPlaying ||
+        !adSkipEnabled || !adSignalIsFresh() || adInstanceId == 0) {
+        return;
+    }
+
+    if (skipAttemptAdInstance != adInstanceId) {
+        skipAttemptAdInstance = adInstanceId;
+        skipAttemptCount = 0;
+        lastSkipMs = 0;
+    }
+
+    if (autoSkipPending || skipAttemptCount >= AD_SKIP_MAX_ATTEMPTS) {
+        return;
+    }
+
+    const uint32_t now = millis();
+    if (skipAttemptCount > 0 &&
+        (uint32_t)(now - lastSkipMs) < AD_SKIP_RETRY_INTERVAL_MS) {
+        return;
+    }
+
+    autoSkipPending = true;
+    pendingAutoSkipAdInstance = adInstanceId;
+    pendingAutoSkipQueuedAtMs = now;
+
+    Serial.printf("[AUTO SKIP] Queued attempt %u/%u for ad instance #%lu\n",
+                  (unsigned)(skipAttemptCount + 1),
+                  (unsigned)AD_SKIP_MAX_ATTEMPTS,
+                  (unsigned long)adInstanceId);
+}
+
+static void tryAutomaticAdSeek() {
+    if (!cfg.autoSkip || !loungeConnected || !adPlaying ||
+        !adSignalIsFresh() || adInstanceId == 0 ||
+        adDuration <= 0.0f || !isfinite(adDuration) ||
+        !isfinite(adCurrentTime) ||
+        lastAdSeekCommandInstance == adInstanceId ||
+        (autoAdSeekPending && pendingAdSeekInstance == adInstanceId)) {
+        return;
+    }
+
+    const uint32_t now = millis();
+    const uint32_t adAge = (uint32_t)(now - adInstanceStartedAtMs);
+
+    if (skipAttemptAdInstance != adInstanceId) {
+        skipAttemptAdInstance = adInstanceId;
+        skipAttemptCount = 0;
+        lastSkipMs = 0;
+    }
+
+    const bool skipAttemptsExhausted =
+        skipAttemptCount >= AD_SKIP_MAX_ATTEMPTS;
+    const bool confirmedUnskippable =
+        adSkippableStateKnown && !adSkippable;
+
+    // Always exhaust a few native skip attempts first when YouTube says the
+    // skip control is enabled. For a confirmed unskippable ad, do not wait.
+    if (adSkipEnabled && !skipAttemptsExhausted) return;
+    if (!confirmedUnskippable && !skipAttemptsExhausted &&
+        adAge < AD_SEEK_UNKNOWN_GRACE_MS) {
+        return;
+    }
+    if (adSkipEnabled && skipAttemptCount > 0 &&
+        (uint32_t)(now - lastSkipMs) < AD_SKIP_RETRY_INTERVAL_MS) {
+        return;
+    }
+
+    // A seek target is only safe when the main-video timeline is known.
+    // The worker re-evaluates this on every cycle, so a late nowPlaying
+    // position sample does not permanently lose the ad-seek opportunity.
+    if (lastPlaybackPositionSampleMs == 0 ||
+        (uint32_t)(now - lastPlaybackPositionSampleMs) > PLAYBACK_POSITION_FRESH_MS ||
+        !playbackHasVideo || playbackDuration <= 0.0f ||
+        !isfinite(playbackDuration) || !isfinite(playbackCurrentTime)) {
+        return;
+    }
+
+    autoAdSeekPending = true;
+    pendingAdSeekInstance = adInstanceId;
+    pendingAdSeekQueuedAtMs = now;
+    Serial.printf("[AD SEEK] Queued fallback for ad #%lu; confirmedUnskippable=%s; skipAttempts=%u; ad %.2f/%.2f s\n",
+                  (unsigned long)adInstanceId,
+                  confirmedUnskippable ? "YES" : "NO",
+                  (unsigned)skipAttemptCount,
+                  adCurrentTime,
+                  adDuration);
+}
+
+static void processAutomaticAdSeek() {
+    const uint32_t now = millis();
+    if (!autoAdSeekPending) return;
+    const uint32_t targetAd = pendingAdSeekInstance;
+    const bool skipFallbackReady =
+        skipAttemptAdInstance == targetAd &&
+        skipAttemptCount >= AD_SKIP_MAX_ATTEMPTS;
+
+    if (!loungeConnected || !cfg.autoSkip || !adPlaying || targetAd == 0 ||
+        targetAd != adInstanceId ||
+        (adSkipEnabled && !skipFallbackReady) ||
+        (uint32_t)(now - pendingAdSeekQueuedAtMs) > AD_SEEK_QUEUE_MAX_AGE_MS ||
+        adDuration <= 0 || !isfinite(adDuration) ||
+        lastPlaybackPositionSampleMs == 0 ||
+        (uint32_t)(now - lastPlaybackPositionSampleMs) > PLAYBACK_POSITION_FRESH_MS ||
+        !playbackHasVideo || playbackDuration <= 0 || !isfinite(playbackDuration)) {
+        autoAdSeekPending = false;
+        pendingAdSeekInstance = 0;
+        pendingAdSeekQueuedAtMs = 0;
+        return;
+    }
+    if (WiFi.status() != WL_CONNECTED || wifiScanRunning || loungeNetworkBusy ||
+        seekVerificationPending || seekRequested) return;
+
+    const float remainingAd = fmaxf(0.0f, adDuration - adCurrentTime);
+    // Use the last confirmed main-video sample. The interpolated clock keeps
+    // advancing while an ad overlay is active and would overestimate the base.
+    const float currentVideoPosition = playbackCurrentTime;
+    float targetPosition = currentVideoPosition + remainingAd +
+                           AD_SEEK_TARGET_MARGIN_SECONDS;
+    if (targetPosition > playbackDuration) targetPosition = playbackDuration;
+    if (!isfinite(currentVideoPosition) || !isfinite(targetPosition) ||
+        targetPosition <= currentVideoPosition + 0.25f) {
+        autoAdSeekPending = false;
+        pendingAdSeekInstance = 0;
+        pendingAdSeekQueuedAtMs = 0;
+        lastAdSeekCommandInstance = targetAd;
+        Serial.println("[AD SEEK] No safe forward target available for this ad.");
+        return;
+    }
+
+    // Mark before sending: an HTTP timeout may still mean YouTube received it.
+    autoAdSeekPending = false;
+    pendingAdSeekInstance = 0;
+    pendingAdSeekQueuedAtMs = 0;
+    lastAdSeekCommandInstance = targetAd;
+
+    Serial.printf("[AD SEEK] Sending seekTo for ad #%lu: video %.2f -> %.2f (remaining ad %.2f s)\n",
+                  (unsigned long)targetAd, currentVideoPosition, targetPosition, remainingAd);
+
+    // Serialize automatic ad seeks with manual seeks and speed changes. Verify
+    // against a fresh post-command playback sample; HTTP 200 alone is not proof
+    // that the TV applied the seek.
+    seekVerificationPending = true;
+    seekVerificationRefreshRequested = false;
+    seekVerificationTarget = targetPosition;
+    seekVerificationGeneration = playbackGeneration;
+    seekVerificationStartedAtMs = millis();
+    seekVerificationBaselineSampleId = playbackPositionSampleId;
+    seekResult = "Ad seek sent; waiting for TV position confirmation";
+
+    if (loungeSendCommand("seekTo", "newTime", String(targetPosition, 2))) {
+        statusLine = "Ad fast-forward seek accepted; verifying TV position";
+        Serial.println("[AD SEEK] Command accepted by server; TV-side execution is not yet confirmed.");
+    } else {
+        seekVerificationPending = false;
+        seekVerificationRefreshRequested = false;
+        statusLine = "Ad fast-forward seek outcome uncertain; not retrying this ad";
+        seekResult = statusLine;
+    }
+}
 
 static void processAutomaticAdSkip() {
-
     if (!autoSkipPending) return;
 
-    // Recheck everything immediately before sending.
+    const uint32_t now = millis();
+
+    // The request is valid only for the exact ad instance that queued it.
     if (!cfg.autoSkip ||
         !loungeConnected ||
         !adPlaying ||
-        !adSkipEnabled) {
+        !adSkipEnabled ||
+        !adSignalIsFresh() ||
+        pendingAutoSkipAdInstance == 0 ||
+        pendingAutoSkipAdInstance != adInstanceId ||
+        (uint32_t)(now - pendingAutoSkipQueuedAtMs) > AD_SKIP_QUEUE_MAX_AGE_MS) {
 
-        Serial.println(
-            "[AUTO SKIP] Cancelled: skip is no longer available."
-        );
-
+        Serial.println("[AUTO SKIP] Cancelled: ad ended, changed, or event became stale.");
         autoSkipPending = false;
+        pendingAutoSkipAdInstance = 0;
+        pendingAutoSkipQueuedAtMs = 0;
         return;
     }
 
-    // Wait only for necessary network operations.
     if (WiFi.status() != WL_CONNECTED ||
         wifiScanRunning ||
         loungeNetworkBusy) {
-
         return;
     }
 
-    // Clear before sending to prevent duplicate commands.
-    autoSkipPending = false;
+    const uint32_t targetAd = adInstanceId;
 
-    Serial.println(
-        "[AUTO SKIP] Sending skipAd immediately..."
-    );
+    // Mark before the network call. A timeout may mean the server received
+    // the command even if the ESP32 did not receive the response.
+    autoSkipPending = false;
+    pendingAutoSkipAdInstance = 0;
+    pendingAutoSkipQueuedAtMs = 0;
+    lastSkipCommandAdInstance = targetAd;
+    skipAttemptAdInstance = targetAd;
+    if (skipAttemptCount < 255) ++skipAttemptCount;
+    lastSkipMs = now;
+
+    Serial.printf("[AUTO SKIP] Sending skipAd attempt %u/%u for ad instance #%lu\n",
+                  (unsigned)skipAttemptCount,
+                  (unsigned)AD_SKIP_MAX_ATTEMPTS,
+                  (unsigned long)targetAd);
 
     if (loungeSendCommand("skipAd")) {
-
-        lastSkipMs = millis();
-
-        statusLine = "Automatic ad skip command sent";
-
-        Serial.println(
-            "[AUTO SKIP] Command accepted."
-        );
-
+        statusLine = "Automatic ad skip command accepted by server";
+        Serial.println("[AUTO SKIP] HTTP accepted; TV-side execution is not confirmed. A bounded retry will follow if the ad remains active.");
     } else {
-
-        statusLine = "Automatic ad skip failed";
-
-        Serial.println(
-            "[AUTO SKIP] Command failed. Waiting for the next YouTube event."
-        );
+        statusLine = "Automatic ad skip outcome uncertain; bounded retry scheduled";
+        Serial.println("[AUTO SKIP] Outcome uncertain; command will be retried at most three times for this ad.");
     }
+}
+
+// Execute user-requested media controls only from the Lounge worker task.
+// Commands are discarded if playback/ad state changed while they were queued.
+static void processPlaybackControls() {
+  const uint32_t now = millis();
+  const bool eventFresh = lastPlaybackEventMs != 0 &&
+      (uint32_t)(now - lastPlaybackEventMs) <= PLAYBACK_CONTROL_FRESH_MS;
+  const bool positionFresh = lastPlaybackPositionSampleMs != 0 &&
+      (uint32_t)(now - lastPlaybackPositionSampleMs) <= PLAYBACK_CONTROL_FRESH_MS;
+  const bool normalPlayback = playbackState == 1 || playbackState == 2;
+  const bool safeSeekPlayback = loungeConnected && eventFresh && positionFresh &&
+      playbackHasVideo && playbackDuration > 0 && isfinite(playbackDuration) &&
+      (normalPlayback || adPlaying);
+  // setPlaybackSpeed does not depend on a position sample. Do not let an
+  // outstanding seek-verification wait block a separate speed command.
+  const bool safeNormalPlayback = loungeConnected && eventFresh &&
+      playbackHasVideo && playbackDuration > 0 && isfinite(playbackDuration) &&
+      normalPlayback && !adPlaying && !adBreakActive;
+
+  // Verify any previously accepted seek before reporting it as successful.
+  if (seekVerificationPending) {
+    if (!loungeConnected || seekVerificationGeneration != playbackGeneration) {
+      seekVerificationPending = false;
+      seekVerificationRefreshRequested = false;
+      seekResult = "Seek verification cancelled: playback context changed";
+    } else {
+      const uint32_t elapsed = now - seekVerificationStartedAtMs;
+      if (!seekVerificationRefreshRequested && elapsed >= SEEK_VERIFY_REFRESH_AFTER_MS) {
+        seekVerificationRefreshRequested = true;
+        if (!loungeSendCommand("getNowPlaying")) {
+          Serial.println("[SEEK] Position refresh request failed; awaiting normal playback events.");
+        }
+      }
+      if (seekVerificationPending && elapsed >= SEEK_VERIFY_TIMEOUT_MS) {
+        seekVerificationPending = false;
+        seekVerificationRefreshRequested = false;
+        seekResult = "Seek sent, but TV position could not be verified";
+        statusLine = seekResult;
+        Serial.println("[SEEK] Verification timed out; no blind retry will be sent.");
+      }
+    }
+  }
+
+  // Atomically take the coalesced relative seek request from the web task.
+  bool takeSeek = false;
+  float delta = 0.0f;
+  uint32_t queuedAt = 0;
+  uint32_t queuedGeneration = 0;
+  portENTER_CRITICAL(&playbackControlMux);
+  if (seekRequested && !seekVerificationPending) {
+    takeSeek = true;
+    delta = pendingSeekDelta;
+    queuedAt = seekQueuedAtMs;
+    queuedGeneration = seekQueuedGeneration;
+    seekRequested = false;
+    pendingSeekDelta = 0.0f;
+    seekQueuedAtMs = 0;
+  }
+  portEXIT_CRITICAL(&playbackControlMux);
+
+  if (takeSeek) {
+    if ((uint32_t)(now - queuedAt) > SEEK_QUEUE_MAX_AGE_MS) {
+      seekResult = "Seek cancelled: request expired in queue";
+      statusLine = seekResult;
+    } else if (queuedGeneration != playbackGeneration || !safeSeekPlayback ||
+               !isfinite(delta) || delta == 0.0f) {
+      seekResult = "Seek cancelled: video or playback state changed";
+      statusLine = seekResult;
+    } else {
+      const float current = getLivePlaybackPosition();
+      float target = current + delta;
+      if (target < 0.0f) target = 0.0f;
+      if (target > playbackDuration) target = playbackDuration;
+
+      if (!isfinite(current) || !isfinite(target) || fabsf(target - current) < 0.75f) {
+        seekResult = "Seek not needed: already at requested boundary";
+        statusLine = seekResult;
+      } else {
+        // Arm verification before POST. Event parsing is performed by this same
+        // Lounge worker, so the next position update is unambiguously post-send.
+        seekVerificationPending = true;
+        seekVerificationRefreshRequested = false;
+        seekVerificationTarget = target;
+        seekVerificationGeneration = playbackGeneration;
+        seekVerificationStartedAtMs = millis();
+        seekVerificationBaselineSampleId = playbackPositionSampleId;
+        seekResult = "Sending seek; waiting for TV confirmation";
+
+        if (loungeSendCommand("seekTo", "newTime", String(target, 2))) {
+          statusLine = "Seek command accepted; verifying TV position";
+          Serial.printf("[SEEK] Sent relative %+0.2fs: %.2f -> %.2f\n",
+                        delta, current, target);
+        } else {
+          seekVerificationPending = false;
+          seekVerificationRefreshRequested = false;
+          seekResult = "Seek command failed or outcome uncertain; not retrying";
+          statusLine = seekResult;
+        }
+      }
+    }
+  }
+
+  // Playback-rate controls are independent of seek verification.
+  if (speedRequested) {
+    const float speed = requestedPlaybackSpeed;
+    speedRequested = false;
+    if (!safeNormalPlayback ||
+        !(fabsf(speed - 1.0f) < 0.01f || fabsf(speed - 1.25f) < 0.01f ||
+          fabsf(speed - 1.5f) < 0.01f || fabsf(speed - 2.0f) < 0.01f)) {
+      statusLine = "Speed change cancelled: playback state changed";
+    } else {
+      if (loungeSendCommand("setPlaybackSpeed", "playbackSpeed", String(speed, 2))) {
+        statusLine = "Playback speed command accepted; waiting for TV confirmation";
+        Serial.printf("[SPEED] Sent setPlaybackSpeed %.2fx; awaiting onPlaybackSpeedChanged\n",
+                      speed);
+        // PyYtLounge requests now-playing after a speed-change event. Mirror
+        // that behaviour so the dashboard can refresh the reported rate.
+        if (!loungeSendCommand("getNowPlaying")) {
+          Serial.println("[SPEED] getNowPlaying refresh failed; awaiting speed event.");
+        }
+      } else {
+        statusLine = "Playback speed command failed or outcome uncertain";
+        Serial.printf("[SPEED] setPlaybackSpeed %.2fx failed or outcome uncertain\n", speed);
+      }
+    }
+  }
 }
 
 // ============================================================
@@ -3346,7 +3990,16 @@ static void parseLoungeEvents(const String &jsonText) {
             data = message[1];
         }
 
-        lastEventId = eventId;
+        // Lounge may replay an already-consumed event after a reconnect or
+        // duplicate frame. Ignore old IDs so stale ad transitions cannot
+        // resurrect an ended ad or overwrite a newer ad's skip flags.
+        if (eventId >= 0 && lastEventId >= 0 && eventId <= lastEventId) {
+            Serial.printf("[EVENT] Ignoring duplicate/out-of-order event ID=%ld (last=%ld)\n",
+                          eventId, lastEventId);
+            continue;
+        }
+
+        if (eventId >= 0) lastEventId = eventId;
         lastEvent = type;
         totalLoungeEvents++;
 
@@ -3403,6 +4056,31 @@ if (type == "onStateChange") {
 
     updatePlaybackData(data);
 
+    const int stateCode = jsonInt(data["state"],
+                                  jsonInt(data["playerState"], -1));
+    if (stateCode == 1081) {
+        if (!adPlaying || adEndObserved) {
+            beginAdInstance("onStateChange:1081");
+        } else {
+            adLastSignalAtMs = millis();
+        }
+        const float adTime = jsonFloat(data["currentTime"], -1.0f);
+        if (adTime >= 0.0f) adCurrentTime = adTime;
+        if (!data["isSkipEnabled"].isNull()) {
+            adSkipEnabled = jsonBool(data["isSkipEnabled"]);
+            adSkipStateKnown = true;
+        }
+        if (!data["isSkippable"].isNull()) {
+            adSkippable = jsonBool(data["isSkippable"]);
+            adSkippableStateKnown = true;
+        }
+        adStatus = "Advertisement";
+        tryAutomaticAdSkip();
+        tryAutomaticAdSeek();
+    } else if (stateCode == 1082) {
+        finishCurrentAd("onStateChange:1082");
+    }
+
     Serial.printf(
         "[PLAYBACK] State=%s Time=%.2f Duration=%.2f\n",
         playbackStateText.c_str(),
@@ -3421,6 +4099,10 @@ if (type == "onStateChange") {
 if (type == "nowPlaying") {
 
     updatePlaybackData(data);
+    if (adPlaying) {
+        tryAutomaticAdSkip();
+        tryAutomaticAdSeek();
+    }
 
     Serial.println("[NOW PLAYING] Information received.");
 
@@ -3449,141 +4131,130 @@ if (type == "nowPlaying") {
         // ====================================================
 
         if (type == "onAdStateChange") {
+            const int adState = jsonInt(data["adState"], -1);
+            const float currentTime = jsonFloat(data["currentTime"], -1.0f);
+            const uint32_t now = millis();
 
-            int adState =
-                jsonInt(data["adState"], -1);
-
-            float currentTime =
-                jsonFloat(data["currentTime"], -1.0f);
-
-            if (currentTime >= 0) {
-                adCurrentTime = currentTime;
-            }
-
-            // Only update skip status if YouTube actually
-            // supplied the isSkipEnabled field.
-
-            if (!data["isSkipEnabled"].isNull()) {
-
-                adSkipEnabled =
-                    jsonBool(data["isSkipEnabled"]);
-            }
-
-
-            // Only treat known states as authoritative.
-            // Clear old skip flags when a genuinely new ad begins.
             if (adState == 1081) {
-
-                if (!adPlaying) {
-                    adSkipEnabled = false;
-                    adSkippable = false;
+                if (!adPlaying || adEndObserved) {
+                    beginAdInstance("onAdStateChange:1081");
+                } else {
+                    adLastSignalAtMs = now;
                 }
 
-                adPlaying = true;
+                if (currentTime >= 0) adCurrentTime = currentTime;
+
+                if (!data["isSkipEnabled"].isNull()) {
+                    adSkipEnabled = jsonBool(data["isSkipEnabled"]);
+                    adSkipStateKnown = true;
+                }
+                if (!data["isSkippable"].isNull()) {
+                    adSkippable = jsonBool(data["isSkippable"]);
+                    adSkippableStateKnown = true;
+                }
+
                 adStatus = "Advertisement";
+                Serial.printf(
+                    "[AD STATE] 1081: ad=%lu time=%.3f skipKnown=%s skipEnabled=%s break=%s\n",
+                    (unsigned long)adInstanceId,
+                    currentTime,
+                    adSkipStateKnown ? "YES" : "NO",
+                    adSkipEnabled ? "YES" : "NO",
+                    adBreakActive ? "YES" : "NO"
+                );
+
+                tryAutomaticAdSkip();
+                tryAutomaticAdSeek();
 
             } else if (adState == 1082) {
+                finishCurrentAd("onAdStateChange:1082");
 
-                adPlaying = false;
-                adSkipEnabled = false;
-                adSkippable = false;
+            } else {
+                // Unknown ad-state values are diagnostic only. Do not
+                // guess whether the current ad or break has ended.
+                adLastSignalAtMs = now;
+                Serial.printf("[AD STATE] Unknown state=%d; preserving known state\n",
+                              adState);
 
-                // A queued skip belongs to the ad that just ended.
-                // Never allow it to spill over to the next advertisement.
-                autoSkipPending = false;
-
-                adStatus = "Ad finished or skipped";
-                adCurrentTime = 0;
-                adDuration = 0;
-                adTitle = "";
+                if (!data["isSkipEnabled"].isNull() && adPlaying) {
+                    adSkipEnabled = jsonBool(data["isSkipEnabled"]);
+                    adSkipStateKnown = true;
+                        tryAutomaticAdSkip();
+                        tryAutomaticAdSeek();
+                }
             }
-
-
-            Serial.printf(
-                "[AD STATE] State=%d Time=%.3f Playing=%s SkipEnabled=%s\n",
-                adState,
-                currentTime,
-                adPlaying ? "YES" : "NO",
-                adSkipEnabled ? "YES" : "NO"
-            );
-
-            tryAutomaticAdSkip();
 
             continue;
         }
-
 
         // ====================================================
         // AD PLAYING
         // ====================================================
 
         if (type == "adPlaying") {
+            String title = jsonString(data["adTitle"], "Advertisement");
+            const float currentTime = jsonFloat(data["currentTime"], -1.0f);
+            const float duration = jsonFloat(data["duration"], -1.0f);
+            const uint32_t now = millis();
 
-            String title =
-                jsonString(
-                    data["adTitle"],
-                    "Advertisement"
-                );
+            // Some firmware/player versions may not emit a separate 1082
+            // between consecutive ads. Detect a clear clock reset or title
+            // change as a new ad instance, but do not split on minor jitter.
+            bool newAdInstance = (!adPlaying || adEndObserved);
 
-            float currentTime =
-                jsonFloat(data["currentTime"], -1.0f);
-
-            float duration =
-                jsonFloat(data["duration"], -1.0f);
-
-if (currentTime >= 0) {
-    adCurrentTime = currentTime;
-}
-
-if (duration >= 0) {
-    adDuration = duration;
-}
-
-adTitle = title;
-
-            // Do not carry skip availability over from the previous ad.
-            // The current event can set the flags again below if supplied.
-            if (!adPlaying) {
-                adSkipEnabled = false;
-                adSkippable = false;
+            if (!newAdInstance &&
+                currentTime >= 0.0f &&
+                adCurrentTime > 1.0f &&
+                currentTime + 0.25f < adCurrentTime) {
+                newAdInstance = true;
             }
 
-            adPlaying = true;
-            adStatus = title;
+            if (!newAdInstance &&
+                !title.isEmpty() &&
+                !adTitle.isEmpty() &&
+                title != adTitle &&
+                title != "Advertisement" &&
+                adTitle != "Advertisement") {
+                newAdInstance = true;
+            }
 
-            // Update these only if the event contains them.
+            if (newAdInstance) {
+                beginAdInstance("adPlaying");
+            } else {
+                adLastSignalAtMs = now;
+            }
+
+            if (currentTime >= 0) adCurrentTime = currentTime;
+            if (duration >= 0) adDuration = duration;
+            if (!title.isEmpty()) adTitle = title;
+            adStatus = title.isEmpty() ? "Advertisement" : title;
 
             if (!data["isSkippable"].isNull()) {
-
-                adSkippable =
-                    jsonBool(data["isSkippable"]);
+                adSkippable = jsonBool(data["isSkippable"]);
+                adSkippableStateKnown = true;
             }
 
             if (!data["isSkipEnabled"].isNull()) {
-
-                adSkipEnabled =
-                    jsonBool(data["isSkipEnabled"]);
+                adSkipEnabled = jsonBool(data["isSkipEnabled"]);
+                adSkipStateKnown = true;
             }
 
-
             Serial.printf(
-                "[AD PLAYING] Title=%s\n",
-                title.c_str()
-            );
-
-            Serial.printf(
-                "[AD] Time=%.3f Duration=%.3f Skippable=%s SkipEnabled=%s\n",
+                "[AD PLAYING] Break=%lu Ad=%lu Title=%s Time=%.3f Duration=%.3f Skippable=%s SkipKnown=%s SkipEnabled=%s\n",
+                (unsigned long)adBreakCount,
+                (unsigned long)adInstanceId,
+                adTitle.c_str(),
                 currentTime,
                 duration,
                 adSkippable ? "YES" : "NO",
+                adSkipStateKnown ? "YES" : "NO",
                 adSkipEnabled ? "YES" : "NO"
             );
 
             tryAutomaticAdSkip();
-
+            tryAutomaticAdSeek();
             continue;
         }
-
 
         // ====================================================
         // TV DISCONNECTED
@@ -3941,6 +4612,8 @@ static void loungeTask(void *parameter) {
   loungeTokenRefreshRequired = true;
   loungeTokenLastRefreshMs = 0;
   for (;;) {
+    maintainAdBreakState();
+
         // --------------------------------------------------------
     // MANUAL TV DISCONNECTION
     // --------------------------------------------------------
@@ -3959,7 +4632,7 @@ static void loungeTask(void *parameter) {
 
       skipRequested = false;
       autoSkipPending = false;
-
+  
       disconnectTvRequested = false;
 
       statusLine = "TV disconnected";
@@ -4069,20 +4742,42 @@ static void loungeTask(void *parameter) {
     }
     if (skipRequested) {
       skipRequested = false;
-      if (!loungeConnected) statusLine = "TV is not connected";
-      else if (!adPlaying || !adSkipEnabled) statusLine = "Skip unavailable";
-      else if (lastSkipMs != 0 && millis() - lastSkipMs < AUTO_SKIP_COOLDOWN_MS) {
-        Serial.println("[MANUAL SKIP] Cooldown active.");
-      } else if (loungeSendCommand("skipAd")) {
+
+      if (!loungeConnected) {
+        statusLine = "TV is not connected";
+      } else if (!adPlaying || !adSkipEnabled || !adSignalIsFresh()) {
+        statusLine = "Skip unavailable or ad state is stale";
+      } else if (adInstanceId == 0 ||
+                 lastSkipCommandAdInstance == adInstanceId) {
+        statusLine = "A skip command was already attempted for this ad";
+      } else {
+        lastSkipCommandAdInstance = adInstanceId;
+        skipAttemptAdInstance = adInstanceId;
+        if (skipAttemptCount < 255) ++skipAttemptCount;
         lastSkipMs = millis();
-        statusLine = "Skip command sent";
-      } else statusLine = "Skip command failed";
+        if (loungeSendCommand("skipAd")) {
+          statusLine = "Manual skip command accepted; automatic fallback remains active";
+        } else {
+          statusLine = "Manual skip outcome uncertain; automatic retry remains active";
+        }
+      }
     }
+
     loungeSubscribeOnce();
 
-    // The event stream has released its network lock.
-    // Process any queued automatic skip.
+    // Re-evaluate on every worker cycle. Ad metadata and the main-video
+    // position can arrive in separate Lounge events; do not lose a fallback
+    // merely because one arrived before the other.
+    if (adPlaying) {
+      tryAutomaticAdSkip();
+      tryAutomaticAdSeek();
+    }
+
+    // The event stream has released the network lock. Process queued actions
+    // only after confirming the same ad instance is still active.
     processAutomaticAdSkip();
+    processAutomaticAdSeek();
+    processPlaybackControls();
 
     vTaskDelay(pdMS_TO_TICKS(250));
   }
